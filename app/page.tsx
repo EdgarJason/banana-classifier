@@ -424,10 +424,31 @@ export default function BananaClassifierPage() {
       const formData = new FormData();
       formData.append("file", imageFile);
 
-      const response = await fetch(backendUrl, {
-        method: "POST",
-        body: formData,
-      });
+      const targetUrl = backendUrl.endsWith("/api/classify") || backendUrl.endsWith("/predict")
+        ? backendUrl
+        : `${backendUrl.replace(/\/+$/, "")}/api/classify`;
+
+      let response: Response;
+      try {
+        response = await fetch(targetUrl, {
+          method: "POST",
+          body: formData,
+        });
+        if (!response.ok && targetUrl !== "/api/classify") {
+          const fallbackRes = await fetch("/api/classify", {
+            method: "POST",
+            body: formData,
+          });
+          if (fallbackRes.ok) {
+            response = fallbackRes;
+          }
+        }
+      } catch {
+        response = await fetch("/api/classify", {
+          method: "POST",
+          body: formData,
+        });
+      }
 
       if (!response.ok) {
         const errData = await response.json().catch(() => ({}));

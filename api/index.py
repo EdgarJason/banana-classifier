@@ -81,6 +81,10 @@ def load_all_models():
         try:
             import joblib
             model_pcd_ml = joblib.load(JOBLIB_MODEL_PATH)
+            if hasattr(model_pcd_ml, "named_steps"):
+                imp = model_pcd_ml.named_steps.get("imputer")
+                if imp and not hasattr(imp, "_fill_dtype"):
+                    imp._fill_dtype = np.float64
             load_errors.pop("pcd_ml", None)
             print(f"[OK] PCD+ML Model loaded from: {JOBLIB_MODEL_PATH}")
         except Exception as e:
@@ -186,19 +190,9 @@ def extract_pcd_features_from_pil(pil_img, pipeline):
 
     expected_cols = getattr(pipeline, "feature_names_in_", None)
     if expected_cols is not None:
-        if pd is not None:
-            try:
-                return pd.DataFrame([{col: data.get(col, 0.0) for col in expected_cols}])
-            except Exception:
-                pass
-        return np.array([[data.get(col, 0.0) for col in expected_cols]], dtype=np.float32)
+        return np.array([[data.get(col, 0.0) for col in expected_cols]], dtype=np.float64)
     else:
-        if pd is not None:
-            try:
-                return pd.DataFrame([data])
-            except Exception:
-                pass
-        return np.array([list(data.values())], dtype=np.float32)
+        return np.array([list(data.values())], dtype=np.float64)
 
 def normalize_label(raw_label):
     lbl = str(raw_label).lower().strip()
@@ -213,6 +207,9 @@ def normalize_label(raw_label):
 # --- Section: Health Check Endpoints ---
 @app.route("/", methods=["GET"])
 @app.route("/health", methods=["GET"])
+@app.route("/api", methods=["GET"])
+@app.route("/api/index", methods=["GET"])
+@app.route("/api/index.py", methods=["GET"])
 def health_check():
     return jsonify({
         "status": "online",
@@ -274,6 +271,8 @@ def upload_model():
 @app.route("/predict", methods=["POST"])
 @app.route("/api/classify", methods=["POST"])
 @app.route("/api/predict", methods=["POST"])
+@app.route("/api/index", methods=["POST"])
+@app.route("/api/index.py", methods=["POST"])
 def predict():
     file = request.files.get("file") or request.files.get("image")
     if not file or file.filename == "":
@@ -292,11 +291,25 @@ def predict():
         if model_pcd_ml is not None:
             try:
                 features_input = extract_pcd_features_from_pil(pil_img, model_pcd_ml)
-                pred = model_pcd_ml.predict(features_input)[0]
+                clf = model_pcd_ml.named_steps.get("classifier", model_pcd_ml) if hasattr(model_pcd_ml, "named_steps") else model_pcd_ml
+
+                if hasattr(model_pcd_ml, "named_steps"):
+                    imp = model_pcd_ml.named_steps.get("imputer")
+                    if imp and not hasattr(imp, "_fill_dtype"):
+                        imp._fill_dtype = np.float64
+
+                try:
+                    pred = model_pcd_ml.predict(features_input)[0]
+                except Exception:
+                    pred = clf.predict(features_input)[0]
+
                 conf = 95.0
-                if hasattr(model_pcd_ml, "predict_proba"):
+                try:
+                    probas = model_pcd_ml.predict_proba(features_input)[0]
+                    conf = float(np.max(probas)) * 100
+                except Exception:
                     try:
-                        probas = model_pcd_ml.predict_proba(features_input)[0]
+                        probas = clf.predict_proba(features_input)[0]
                         conf = float(np.max(probas)) * 100
                     except Exception:
                         pass
