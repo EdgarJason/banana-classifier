@@ -354,18 +354,31 @@ export default function BananaClassifierPage() {
     }
   };
 
-  // --- Confetti Animation ---
+  // --- Scan Complete Effects (Audio & Confetti) ---
+  const playBananaSound = () => {
+    try {
+      const audio = new Audio("/sounds/Minion-Saying-Banana-SnapYT.App.m4a");
+      audio.volume = 0.9;
+      audio.play().catch(() => {});
+    } catch {
+      // Audio playback fallback
+    }
+  };
+
   useEffect(() => {
-    if (resultsData && resultsData.prediction === "ripe") {
-      try {
-        confetti({
-          particleCount: 100,
-          spread: 80,
-          origin: { y: 0.55 },
-          colors: ["#FACC15", "#F59E0B", "#FDE047", "#38BDF8"],
-        });
-      } catch {
-        // Fallback
+    if (resultsData) {
+      playBananaSound();
+      if (resultsData.prediction === "ripe") {
+        try {
+          confetti({
+            particleCount: 100,
+            spread: 80,
+            origin: { y: 0.55 },
+            colors: ["#FACC15", "#F59E0B", "#FDE047", "#38BDF8"],
+          });
+        } catch {
+          // Fallback
+        }
       }
     }
   }, [resultsData]);
