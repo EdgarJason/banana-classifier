@@ -2,7 +2,6 @@ import os
 import io
 import warnings
 import numpy as np
-import pandas as pd
 from PIL import Image
 from flask import Flask, request, jsonify
 
@@ -23,6 +22,12 @@ except ImportError:
         response.headers.add("Access-Control-Allow-Methods", "GET,PUT,POST,DELETE,OPTIONS")
         return response
 
+# --- Optional Pandas Import ---
+try:
+    import pandas as pd
+except ImportError:
+    pd = None
+
 # --- Interpreter Helper ---
 try:
     from ai_edge_litert.interpreter import Interpreter
@@ -38,15 +43,28 @@ except ImportError:
 
 # --- Path Configurations ---
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MODELS_DIR = os.path.join(BASE_DIR, "models")
-if not os.path.exists(MODELS_DIR):
-    ALT_DIR = os.path.join(BASE_DIR, "..", "models")
-    if os.path.exists(ALT_DIR):
-        MODELS_DIR = ALT_DIR
 
-TFLITE_RAW_PATH = os.path.join(MODELS_DIR, "best_finetuned_model.tflite")
-TFLITE_MIXED_PATH = os.path.join(MODELS_DIR, "best_mixed_model.tflite")
-JOBLIB_MODEL_PATH = os.path.join(MODELS_DIR, "best_model.joblib")
+def find_model_path(filename):
+    search_dirs = [
+        os.path.join(BASE_DIR, "models"),
+        os.path.join(BASE_DIR, "api", "models"),
+        os.path.join(BASE_DIR, "..", "models"),
+        os.path.join(BASE_DIR, "..", "api", "models"),
+        os.path.join(os.getcwd(), "models"),
+        os.path.join(os.getcwd(), "api", "models"),
+        os.path.join(os.getcwd(), "banana-classifier", "api", "models"),
+        os.path.join("/var/task", "models"),
+        os.path.join("/var/task", "api", "models"),
+    ]
+    for d in search_dirs:
+        p = os.path.join(d, filename)
+        if os.path.exists(p):
+            return p
+    return os.path.join(BASE_DIR, "models", filename)
+
+TFLITE_RAW_PATH = find_model_path("best_finetuned_model.tflite")
+TFLITE_MIXED_PATH = find_model_path("best_mixed_model.tflite")
+JOBLIB_MODEL_PATH = find_model_path("best_model.joblib")
 
 CLASS_NAMES = ["half_ripe", "ripe", "unripe"]
 
@@ -54,31 +72,45 @@ CLASS_NAMES = ["half_ripe", "ripe", "unripe"]
 model_pcd_ml = None
 interp_raw = None
 interp_mixed = None
+load_errors = {}
 
 def load_all_models():
-    global model_pcd_ml, interp_raw, interp_mixed
+    global model_pcd_ml, interp_raw, interp_mixed, load_errors
 
     if os.path.exists(JOBLIB_MODEL_PATH):
         try:
             import joblib
             model_pcd_ml = joblib.load(JOBLIB_MODEL_PATH)
+            load_errors.pop("pcd_ml", None)
+            print(f"[OK] PCD+ML Model loaded from: {JOBLIB_MODEL_PATH}")
         except Exception as e:
+            load_errors["pcd_ml"] = str(e)
             print(f"[ERROR] PCD+ML load error: {e}")
+    else:
+        load_errors["pcd_ml"] = f"File {os.path.basename(JOBLIB_MODEL_PATH)} not found"
 
     if Interpreter is not None:
         if os.path.exists(TFLITE_RAW_PATH):
             try:
                 interp_raw = Interpreter(model_path=TFLITE_RAW_PATH)
                 interp_raw.allocate_tensors()
+                load_errors.pop("raw_mobilenet", None)
             except Exception as e:
+                load_errors["raw_mobilenet"] = str(e)
                 print(f"[ERROR] Raw TFLite load error: {e}")
+        else:
+            load_errors["raw_mobilenet"] = f"File {os.path.basename(TFLITE_RAW_PATH)} not found"
 
         if os.path.exists(TFLITE_MIXED_PATH):
             try:
                 interp_mixed = Interpreter(model_path=TFLITE_MIXED_PATH)
                 interp_mixed.allocate_tensors()
+                load_errors.pop("pcd_mobilenet", None)
             except Exception as e:
+                load_errors["pcd_mobilenet"] = str(e)
                 print(f"[ERROR] Mixed TFLite load error: {e}")
+        else:
+            load_errors["pcd_mobilenet"] = f"File {os.path.basename(TFLITE_MIXED_PATH)} not found"
 
 load_all_models()
 
@@ -152,13 +184,21 @@ def extract_pcd_features_from_pil(pil_img, pipeline):
         for idx, ang in enumerate(angle_names):
             data[f"GLCM_{prop}_{ang}"] = float(vals[idx])
 
-    if hasattr(pipeline, "feature_names_in_"):
-        expected_cols = list(pipeline.feature_names_in_)
-        df = pd.DataFrame([{col: data.get(col, 0.0) for col in expected_cols}])
+    expected_cols = getattr(pipeline, "feature_names_in_", None)
+    if expected_cols is not None:
+        if pd is not None:
+            try:
+                return pd.DataFrame([{col: data.get(col, 0.0) for col in expected_cols}])
+            except Exception:
+                pass
+        return np.array([[data.get(col, 0.0) for col in expected_cols]], dtype=np.float32)
     else:
-        df = pd.DataFrame([data])
-
-    return df
+        if pd is not None:
+            try:
+                return pd.DataFrame([data])
+            except Exception:
+                pass
+        return np.array([list(data.values())], dtype=np.float32)
 
 def normalize_label(raw_label):
     lbl = str(raw_label).lower().strip()
@@ -181,32 +221,36 @@ def health_check():
             "pcd_ml": model_pcd_ml is not None,
             "raw_mobilenet": interp_raw is not None,
             "pcd_mobilenet": interp_mixed is not None
-        }
+        },
+        "errors": load_errors
     })
 
 # --- Section: Models Status & Upload Endpoints ---
 @app.route("/api/models", methods=["GET"])
+@app.route("/models", methods=["GET"])
 def get_models_status():
-    def get_info(filename):
-        if filename and os.path.exists(os.path.join(MODELS_DIR, filename)):
-            stats = os.stat(os.path.join(MODELS_DIR, filename))
+    def get_info(filepath, is_loaded):
+        if filepath and os.path.exists(filepath):
+            stats = os.stat(filepath)
             return {
-                "installed": True,
-                "filename": filename,
+                "installed": is_loaded,
+                "filename": os.path.basename(filepath),
                 "sizeMb": f"{stats.st_size / (1024*1024):.2f}"
             }
-        return {"installed": False, "filename": None, "sizeMb": None}
+        return {"installed": False, "filename": os.path.basename(filepath) if filepath else None, "sizeMb": None}
 
     return jsonify({
         "status": "success",
         "models": {
-            "pcd_ml": get_info(os.path.basename(JOBLIB_MODEL_PATH) if os.path.exists(JOBLIB_MODEL_PATH) else None),
-            "raw_mobilenet": get_info(os.path.basename(TFLITE_RAW_PATH) if os.path.exists(TFLITE_RAW_PATH) else None),
-            "pcd_mobilenet": get_info(os.path.basename(TFLITE_MIXED_PATH) if os.path.exists(TFLITE_MIXED_PATH) else None)
-        }
+            "pcd_ml": get_info(JOBLIB_MODEL_PATH, model_pcd_ml is not None),
+            "raw_mobilenet": get_info(TFLITE_RAW_PATH, interp_raw is not None),
+            "pcd_mobilenet": get_info(TFLITE_MIXED_PATH, interp_mixed is not None)
+        },
+        "errors": load_errors
     })
 
 @app.route("/api/models", methods=["POST"])
+@app.route("/models", methods=["POST"])
 def upload_model():
     file = request.files.get("file")
     model_type = request.form.get("modelType")
@@ -215,7 +259,7 @@ def upload_model():
         return jsonify({"error": "file and modelType are required."}), 400
 
     target = "best_model.joblib" if model_type == "pcd_ml" else "best_finetuned_model.tflite" if model_type == "raw_mobilenet" else "best_mixed_model.tflite"
-    dest = os.path.join(MODELS_DIR, target)
+    dest = find_model_path(target)
     file.save(dest)
     load_all_models()
 
@@ -226,8 +270,10 @@ def upload_model():
     })
 
 # --- Section: Prediction Endpoint ---
+@app.route("/", methods=["POST"])
 @app.route("/predict", methods=["POST"])
 @app.route("/api/classify", methods=["POST"])
+@app.route("/api/predict", methods=["POST"])
 def predict():
     file = request.files.get("file") or request.files.get("image")
     if not file or file.filename == "":
@@ -245,12 +291,12 @@ def predict():
         # 1. PCD + ML
         if model_pcd_ml is not None:
             try:
-                features_df = extract_pcd_features_from_pil(pil_img, model_pcd_ml)
-                pred = model_pcd_ml.predict(features_df)[0]
+                features_input = extract_pcd_features_from_pil(pil_img, model_pcd_ml)
+                pred = model_pcd_ml.predict(features_input)[0]
                 conf = 95.0
                 if hasattr(model_pcd_ml, "predict_proba"):
                     try:
-                        probas = model_pcd_ml.predict_proba(features_df)[0]
+                        probas = model_pcd_ml.predict_proba(features_input)[0]
                         conf = float(np.max(probas)) * 100
                     except Exception:
                         pass
@@ -264,9 +310,18 @@ def predict():
                     "model_file": os.path.basename(JOBLIB_MODEL_PATH)
                 }
             except Exception as e:
-                results["experiments"]["pcd_ml"] = {"name": "PCD + ML", "error": str(e), "available": False}
+                results["experiments"]["pcd_ml"] = {
+                    "name": "PCD + ML",
+                    "error": f"Gagal mengekstraksi/inferensi: {str(e)}",
+                    "available": False
+                }
         else:
-            results["experiments"]["pcd_ml"] = {"name": "PCD + ML", "available": False, "note": "Model file not found"}
+            err_msg = load_errors.get("pcd_ml", "Model file not found")
+            results["experiments"]["pcd_ml"] = {
+                "name": "PCD + ML",
+                "available": False,
+                "note": f"Model PCD+ML tidak aktif: {err_msg}"
+            }
 
         # 2. Raw + MobileNetV2 (TFLite)
         if interp_raw is not None:
@@ -297,7 +352,8 @@ def predict():
             except Exception as e:
                 results["experiments"]["raw_mobilenet"] = {"name": "Raw + MobileNetV2", "error": str(e), "available": False}
         else:
-            results["experiments"]["raw_mobilenet"] = {"name": "Raw + MobileNetV2", "available": False, "note": "Model file not found"}
+            err_msg = load_errors.get("raw_mobilenet", "Model file not found")
+            results["experiments"]["raw_mobilenet"] = {"name": "Raw + MobileNetV2", "available": False, "note": err_msg}
 
         # 3. PCD + MobileNetV2 (TFLite with Otsu)
         if interp_mixed is not None:
@@ -337,7 +393,8 @@ def predict():
             except Exception as e:
                 results["experiments"]["pcd_mobilenet"] = {"name": "PCD + MobileNetV2", "error": str(e), "available": False}
         else:
-            results["experiments"]["pcd_mobilenet"] = {"name": "PCD + MobileNetV2", "available": False, "note": "Model file not found"}
+            err_msg = load_errors.get("pcd_mobilenet", "Model file not found")
+            results["experiments"]["pcd_mobilenet"] = {"name": "PCD + MobileNetV2", "available": False, "note": err_msg}
 
         # Final consensus
         primary = results["experiments"].get("raw_mobilenet") or results["experiments"].get("pcd_ml") or results["experiments"].get("pcd_mobilenet")

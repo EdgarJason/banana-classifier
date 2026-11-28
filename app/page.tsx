@@ -28,6 +28,7 @@ export interface ExperimentResult {
   available?: boolean;
   status_text?: string;
   note?: string;
+  error?: string;
   model_file?: string;
 }
 
@@ -917,6 +918,10 @@ export default function BananaClassifierPage() {
                         </div>
                       </div>
                     </div>
+                  ) : resultsData?.experiments?.pcd_ml?.error || resultsData?.experiments?.pcd_ml?.note ? (
+                    <div className="mt-2 py-2 px-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-center text-xs text-amber-300 font-medium">
+                      {resultsData.experiments.pcd_ml.error || resultsData.experiments.pcd_ml.note}
+                    </div>
                   ) : (
                     <div className="mt-2 py-2 text-center text-xs text-slate-500 font-medium">
                       Menunggu foto diunggah...
@@ -968,6 +973,10 @@ export default function BananaClassifierPage() {
                         </div>
                       </div>
                     </div>
+                  ) : resultsData?.experiments?.raw_mobilenet?.error || resultsData?.experiments?.raw_mobilenet?.note ? (
+                    <div className="mt-2 py-2 px-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-center text-xs text-amber-300 font-medium">
+                      {resultsData.experiments.raw_mobilenet.error || resultsData.experiments.raw_mobilenet.note}
+                    </div>
                   ) : (
                     <div className="mt-2 py-2 text-center text-xs text-slate-500 font-medium">
                       Menunggu foto diunggah...
@@ -1018,6 +1027,10 @@ export default function BananaClassifierPage() {
                           />
                         </div>
                       </div>
+                    </div>
+                  ) : resultsData?.experiments?.pcd_mobilenet?.error || resultsData?.experiments?.pcd_mobilenet?.note ? (
+                    <div className="mt-2 py-2 px-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-center text-xs text-amber-300 font-medium">
+                      {resultsData.experiments.pcd_mobilenet.error || resultsData.experiments.pcd_mobilenet.note}
                     </div>
                   ) : (
                     <div className="mt-2 py-2 text-center text-[11px] text-slate-500 italic">
