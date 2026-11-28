@@ -1,7 +1,22 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  /* config options here */
+  rewrites: async () => {
+    return [
+      {
+        source: "/api/classify",
+        destination: "/api/",
+      },
+      {
+        source: "/api/predict",
+        destination: "/api/",
+      },
+      {
+        source: "/api/models",
+        destination: "/api/",
+      },
+    ];
+  },
   experimental: {
     agentFeedback: true,
   },
