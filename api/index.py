@@ -30,12 +30,19 @@ except ImportError:
     try:
         from tflite_runtime.interpreter import Interpreter
     except ImportError:
-        import tensorflow as tf
-        Interpreter = tf.lite.Interpreter
+        try:
+            import tensorflow as tf
+            Interpreter = tf.lite.Interpreter
+        except Exception:
+            Interpreter = None
 
 # --- Path Configurations ---
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODELS_DIR = os.path.join(BASE_DIR, "models")
+if not os.path.exists(MODELS_DIR):
+    ALT_DIR = os.path.join(BASE_DIR, "..", "models")
+    if os.path.exists(ALT_DIR):
+        MODELS_DIR = ALT_DIR
 
 TFLITE_RAW_PATH = os.path.join(MODELS_DIR, "best_finetuned_model.tflite")
 TFLITE_MIXED_PATH = os.path.join(MODELS_DIR, "best_mixed_model.tflite")
@@ -58,19 +65,20 @@ def load_all_models():
         except Exception as e:
             print(f"[ERROR] PCD+ML load error: {e}")
 
-    if os.path.exists(TFLITE_RAW_PATH):
-        try:
-            interp_raw = Interpreter(model_path=TFLITE_RAW_PATH)
-            interp_raw.allocate_tensors()
-        except Exception as e:
-            print(f"[ERROR] Raw TFLite load error: {e}")
+    if Interpreter is not None:
+        if os.path.exists(TFLITE_RAW_PATH):
+            try:
+                interp_raw = Interpreter(model_path=TFLITE_RAW_PATH)
+                interp_raw.allocate_tensors()
+            except Exception as e:
+                print(f"[ERROR] Raw TFLite load error: {e}")
 
-    if os.path.exists(TFLITE_MIXED_PATH):
-        try:
-            interp_mixed = Interpreter(model_path=TFLITE_MIXED_PATH)
-            interp_mixed.allocate_tensors()
-        except Exception as e:
-            print(f"[ERROR] Mixed TFLite load error: {e}")
+        if os.path.exists(TFLITE_MIXED_PATH):
+            try:
+                interp_mixed = Interpreter(model_path=TFLITE_MIXED_PATH)
+                interp_mixed.allocate_tensors()
+            except Exception as e:
+                print(f"[ERROR] Mixed TFLite load error: {e}")
 
 load_all_models()
 
@@ -114,19 +122,20 @@ def extract_pcd_features_from_pil(pil_img, pipeline):
     data = {}
 
     channels = [
-        ('rgb_r', rgb_arr[:, :, 0]), ('rgb_g', rgb_arr[:, :, 1]), ('rgb_b', rgb_arr[:, :, 2]),
-        ('hsv_h', hsv_arr[:, :, 0]), ('hsv_s', hsv_arr[:, :, 1]), ('hsv_v', hsv_arr[:, :, 2])
+        ('RGB_C1', rgb_arr[:, :, 0]), ('RGB_C2', rgb_arr[:, :, 1]), ('RGB_C3', rgb_arr[:, :, 2]),
+        ('HSV_C1', hsv_arr[:, :, 0]), ('HSV_C2', hsv_arr[:, :, 1]), ('HSV_C3', hsv_arr[:, :, 2])
     ]
 
     for name, ch in channels:
         fg_vals = ch[fg_mask] if np.sum(fg_mask) > 0 else ch.flatten()
-        data[f"{name}_mean"] = float(np.mean(fg_vals))
-        data[f"{name}_std"] = float(np.std(fg_vals))
-        data[f"{name}_median"] = float(np.median(fg_vals))
+        prefix = 'R' if name == 'RGB_C1' else 'G' if name == 'RGB_C2' else 'B' if name == 'RGB_C3' else 'H' if name == 'HSV_C1' else 'S' if name == 'HSV_C2' else 'V'
+        data[f"{prefix}_mean"] = float(np.mean(fg_vals))
+        data[f"{prefix}_std"] = float(np.std(fg_vals))
+        data[f"{prefix}_median"] = float(np.median(fg_vals))
 
         hist, _ = np.histogram(fg_vals, bins=16, range=(0, 256), density=True)
         for i, val in enumerate(hist):
-            data[f"{name}_hist_bin_{i}"] = float(val)
+            data[f"{name}_hist_{i}"] = float(val)
 
     data["object_pixel_ratio"] = obj_ratio
 
@@ -141,7 +150,7 @@ def extract_pcd_features_from_pil(pil_img, pipeline):
     for prop in props:
         vals = graycoprops(glcm, prop)[0]
         for idx, ang in enumerate(angle_names):
-            data[f"glcm_{prop}_{ang}"] = float(vals[idx])
+            data[f"GLCM_{prop}_{ang}"] = float(vals[idx])
 
     if hasattr(pipeline, "feature_names_in_"):
         expected_cols = list(pipeline.feature_names_in_)
@@ -163,11 +172,11 @@ def normalize_label(raw_label):
 
 # --- Section: Health Check Endpoints ---
 @app.route("/", methods=["GET"])
-@app.route("/api/health", methods=["GET"])
-def health():
+@app.route("/health", methods=["GET"])
+def health_check():
     return jsonify({
         "status": "online",
-        "service": "Banana Classifier Vercel Serverless API",
+        "service": "Banana Classifier API (Serverless TFLite)",
         "models": {
             "pcd_ml": model_pcd_ml is not None,
             "raw_mobilenet": interp_raw is not None,
@@ -175,16 +184,12 @@ def health():
         }
     })
 
-# --- Section: Models Status Endpoint ---
-@app.route("/api/models", methods=["GET", "POST"])
-def models_status():
-    if request.method == "POST":
-        return jsonify({"status": "read-only", "message": "Model di Vercel dikelola lewat git push."}), 200
-
+# --- Section: Models Status & Upload Endpoints ---
+@app.route("/api/models", methods=["GET"])
+def get_models_status():
     def get_info(filename):
-        p = os.path.join(MODELS_DIR, filename)
-        if filename and os.path.exists(p):
-            stats = os.stat(p)
+        if filename and os.path.exists(os.path.join(MODELS_DIR, filename)):
+            stats = os.stat(os.path.join(MODELS_DIR, filename))
             return {
                 "installed": True,
                 "filename": filename,
@@ -195,15 +200,34 @@ def models_status():
     return jsonify({
         "status": "success",
         "models": {
-            "pcd_ml": get_info("best_model.joblib"),
-            "raw_mobilenet": get_info("best_finetuned_model.tflite"),
-            "pcd_mobilenet": get_info("best_mixed_model.tflite")
+            "pcd_ml": get_info(os.path.basename(JOBLIB_MODEL_PATH) if os.path.exists(JOBLIB_MODEL_PATH) else None),
+            "raw_mobilenet": get_info(os.path.basename(TFLITE_RAW_PATH) if os.path.exists(TFLITE_RAW_PATH) else None),
+            "pcd_mobilenet": get_info(os.path.basename(TFLITE_MIXED_PATH) if os.path.exists(TFLITE_MIXED_PATH) else None)
         }
     })
 
+@app.route("/api/models", methods=["POST"])
+def upload_model():
+    file = request.files.get("file")
+    model_type = request.form.get("modelType")
+
+    if not file or not model_type:
+        return jsonify({"error": "file and modelType are required."}), 400
+
+    target = "best_model.joblib" if model_type == "pcd_ml" else "best_finetuned_model.tflite" if model_type == "raw_mobilenet" else "best_mixed_model.tflite"
+    dest = os.path.join(MODELS_DIR, target)
+    file.save(dest)
+    load_all_models()
+
+    return jsonify({
+        "status": "success",
+        "message": f"Model {model_type} updated successfully",
+        "filename": target
+    })
+
 # --- Section: Prediction Endpoint ---
+@app.route("/predict", methods=["POST"])
 @app.route("/api/classify", methods=["POST"])
-@app.route("/api/predict", methods=["POST"])
 def predict():
     file = request.files.get("file") or request.files.get("image")
     if not file or file.filename == "":
@@ -233,30 +257,30 @@ def predict():
 
                 results["experiments"]["pcd_ml"] = {
                     "name": "PCD + ML",
-                    "method": "Ekstraksi 135 Fitur Citra (Otsu, Warna, GLCM) + Random Forest",
+                    "method": "Ekstraksi Fitur Citra (Otsu, Warna, GLCM) + Random Forest",
                     "prediction": normalize_label(pred),
                     "confidence": round(conf, 1),
                     "available": True,
-                    "model_file": "best_model.joblib"
+                    "model_file": os.path.basename(JOBLIB_MODEL_PATH)
                 }
             except Exception as e:
                 results["experiments"]["pcd_ml"] = {"name": "PCD + ML", "error": str(e), "available": False}
         else:
-            results["experiments"]["pcd_ml"] = {"name": "PCD + ML", "available": False, "note": "Model not loaded"}
+            results["experiments"]["pcd_ml"] = {"name": "PCD + ML", "available": False, "note": "Model file not found"}
 
         # 2. Raw + MobileNetV2 (TFLite)
         if interp_raw is not None:
             try:
-                raw_resized = pil_img.resize((224, 224))
-                raw_arr = np.array(raw_resized, dtype=np.float32)
+                resized_raw = pil_img.resize((224, 224), Image.Resampling.BILINEAR)
+                raw_arr = np.array(resized_raw, dtype=np.float32)
                 raw_proc = (raw_arr / 127.5) - 1.0
                 raw_proc = np.expand_dims(raw_proc, axis=0)
 
-                in_det = interp_raw.get_input_details()[0]['index']
-                out_det = interp_raw.get_output_details()[0]['index']
-                interp_raw.set_tensor(in_det, raw_proc)
+                input_details = interp_raw.get_input_details()
+                output_details = interp_raw.get_output_details()
+                interp_raw.set_tensor(input_details[0]["index"], raw_proc)
                 interp_raw.invoke()
-                preds = interp_raw.get_tensor(out_det)[0]
+                preds = interp_raw.get_tensor(output_details[0]["index"])[0]
 
                 top_idx = int(np.argmax(preds))
                 conf = float(preds[top_idx])
@@ -264,55 +288,56 @@ def predict():
 
                 results["experiments"]["raw_mobilenet"] = {
                     "name": "Raw + MobileNetV2",
-                    "method": "Deep Learning MobileNetV2 (TFLite Serverless)",
+                    "method": "Deep Learning (Tanpa Pra-proses Segmentasi)",
                     "prediction": normalize_label(pred_label),
                     "confidence": round(conf * 100, 1),
                     "available": True,
-                    "model_file": "best_finetuned_model.tflite"
+                    "model_file": os.path.basename(TFLITE_RAW_PATH)
                 }
             except Exception as e:
                 results["experiments"]["raw_mobilenet"] = {"name": "Raw + MobileNetV2", "error": str(e), "available": False}
         else:
-            results["experiments"]["raw_mobilenet"] = {"name": "Raw + MobileNetV2", "available": False, "note": "Model not loaded"}
+            results["experiments"]["raw_mobilenet"] = {"name": "Raw + MobileNetV2", "available": False, "note": "Model file not found"}
 
-        # 3. PCD + MobileNetV2 (TFLite)
+        # 3. PCD + MobileNetV2 (TFLite with Otsu)
         if interp_mixed is not None:
             try:
                 gray_arr = np.array(pil_img.convert("L"), dtype=np.uint8)
                 th = compute_otsu_threshold(gray_arr)
-                mask = (gray_arr < th).astype(np.uint8)
+                mask = (gray_arr < th).astype(np.uint8) * 255
                 if np.sum(mask > 0) < 50:
-                    mask = np.ones_like(gray_arr, dtype=np.uint8)
+                    mask = np.ones_like(gray_arr, dtype=np.uint8) * 255
 
-                rgb_arr = np.array(pil_img, dtype=np.uint8)
-                segmented_arr = rgb_arr * mask[:, :, np.newaxis]
-                seg_pil = Image.fromarray(segmented_arr).resize((224, 224))
-                seg_np = np.array(seg_pil, dtype=np.float32)
-                seg_proc = (seg_np / 127.5) - 1.0
+                rgb_arr = np.array(pil_img.convert("RGB"), dtype=np.uint8)
+                segmented_rgb = np.where(mask[:, :, None] > 0, rgb_arr, 0).astype(np.uint8)
+
+                seg_img = Image.fromarray(segmented_rgb).resize((224, 224), Image.Resampling.BILINEAR)
+                seg_arr = np.array(seg_img, dtype=np.float32)
+                seg_proc = (seg_arr / 127.5) - 1.0
                 seg_proc = np.expand_dims(seg_proc, axis=0)
 
-                in_det_m = interp_mixed.get_input_details()[0]['index']
-                out_det_m = interp_mixed.get_output_details()[0]['index']
-                interp_mixed.set_tensor(in_det_m, seg_proc)
+                in_det = interp_mixed.get_input_details()
+                out_det = interp_mixed.get_output_details()
+                interp_mixed.set_tensor(in_det[0]["index"], seg_proc)
                 interp_mixed.invoke()
-                preds_m = interp_mixed.get_tensor(out_det_m)[0]
+                preds = interp_mixed.get_tensor(out_det[0]["index"])[0]
 
-                top_i = int(np.argmax(preds_m))
-                conf_m = float(preds_m[top_i])
-                pred_lbl_m = CLASS_NAMES[top_i] if top_i < len(CLASS_NAMES) else f"class_{top_i}"
+                top_i = int(np.argmax(preds))
+                conf = float(preds[top_i])
+                pred_lbl = CLASS_NAMES[top_i] if top_i < len(CLASS_NAMES) else f"class_{top_i}"
 
                 results["experiments"]["pcd_mobilenet"] = {
                     "name": "PCD + MobileNetV2",
-                    "method": "Segmentasi Otsu + MobileNetV2 (TFLite Serverless)",
-                    "prediction": normalize_label(pred_lbl_m),
-                    "confidence": round(conf_m * 100, 1),
+                    "method": "Segmentasi Otsu + MobileNetV2",
+                    "prediction": normalize_label(pred_lbl),
+                    "confidence": round(conf * 100, 1),
                     "available": True,
-                    "model_file": "best_mixed_model.tflite"
+                    "model_file": os.path.basename(TFLITE_MIXED_PATH)
                 }
             except Exception as e:
                 results["experiments"]["pcd_mobilenet"] = {"name": "PCD + MobileNetV2", "error": str(e), "available": False}
         else:
-            results["experiments"]["pcd_mobilenet"] = {"name": "PCD + MobileNetV2", "available": False, "note": "Model not loaded"}
+            results["experiments"]["pcd_mobilenet"] = {"name": "PCD + MobileNetV2", "available": False, "note": "Model file not found"}
 
         # Final consensus
         primary = results["experiments"].get("raw_mobilenet") or results["experiments"].get("pcd_ml") or results["experiments"].get("pcd_mobilenet")
