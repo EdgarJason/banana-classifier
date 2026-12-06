@@ -143,6 +143,7 @@ def compute_otsu_threshold(gray_arr):
 
 def extract_pcd_features_from_pil(pil_img, pipeline):
     from skimage.feature import graycomatrix, graycoprops
+    from skimage.measure import label, regionprops
 
     rgb_arr = np.array(pil_img.convert("RGB"), dtype=np.uint8)
     hsv_arr = np.array(pil_img.convert("HSV"), dtype=np.uint8)
@@ -188,6 +189,28 @@ def extract_pcd_features_from_pil(pil_img, pipeline):
         for idx, ang in enumerate(angle_names):
             data[f"GLCM_{prop}_{ang}"] = float(vals[idx])
 
+    labeled_mask = label(fg_mask)
+    regions = regionprops(labeled_mask)
+    if regions:
+        largest = max(regions, key=lambda r: r.area)
+        area = float(largest.area)
+        perimeter = float(largest.perimeter)
+        circularity = float((4.0 * np.pi * area) / (perimeter ** 2)) if perimeter > 0 else 0.0
+        eccentricity = float(largest.eccentricity)
+        solidity = float(largest.solidity)
+        major_len = float(getattr(largest, "axis_major_length", getattr(largest, "major_axis_length", 0.0)))
+        minor_len = float(getattr(largest, "axis_minor_length", getattr(largest, "minor_axis_length", 0.0)))
+        aspect_ratio = float(major_len / minor_len) if minor_len > 0 else 1.0
+    else:
+        area, perimeter, circularity, eccentricity, solidity, aspect_ratio = 0.0, 0.0, 0.0, 0.0, 0.0, 1.0
+
+    data["shape_area"] = area
+    data["shape_perimeter"] = perimeter
+    data["shape_circularity"] = circularity
+    data["shape_eccentricity"] = eccentricity
+    data["shape_solidity"] = solidity
+    data["shape_aspect_ratio"] = aspect_ratio
+
     expected_cols = getattr(pipeline, "feature_names_in_", None)
     if expected_cols is not None:
         return np.array([[data.get(col, 0.0) for col in expected_cols]], dtype=np.float64)
@@ -222,7 +245,7 @@ def health_check():
         "errors": load_errors
     })
 
-# --- Section: Models Status & Upload Endpoints ---
+# --- Section: Models Status Endpoint ---
 @app.route("/api/models", methods=["GET"])
 @app.route("/models", methods=["GET"])
 def get_models_status():
@@ -244,26 +267,6 @@ def get_models_status():
             "pcd_mobilenet": get_info(TFLITE_MIXED_PATH, interp_mixed is not None)
         },
         "errors": load_errors
-    })
-
-@app.route("/api/models", methods=["POST"])
-@app.route("/models", methods=["POST"])
-def upload_model():
-    file = request.files.get("file")
-    model_type = request.form.get("modelType")
-
-    if not file or not model_type:
-        return jsonify({"error": "file and modelType are required."}), 400
-
-    target = "best_model.joblib" if model_type == "pcd_ml" else "best_finetuned_model.tflite" if model_type == "raw_mobilenet" else "best_mixed_model.tflite"
-    dest = find_model_path(target)
-    file.save(dest)
-    load_all_models()
-
-    return jsonify({
-        "status": "success",
-        "message": f"Model {model_type} updated successfully",
-        "filename": target
     })
 
 # --- Section: Prediction Endpoint ---

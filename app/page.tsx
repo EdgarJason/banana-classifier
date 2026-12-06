@@ -9,12 +9,6 @@ import {
   RefreshCw,
   ArrowRight,
   Zap,
-  Cpu,
-  Binary,
-  Clock,
-  CheckCircle2,
-  FolderUp,
-  X,
 } from "lucide-react";
 
 // --- Types & Interfaces ---
@@ -40,19 +34,6 @@ interface MultiModelResponse {
     raw_mobilenet: ExperimentResult;
     pcd_mobilenet: ExperimentResult;
   };
-}
-
-interface ModelInfo {
-  installed: boolean;
-  filename: string | null;
-  sizeMb: string | null;
-  updatedAt?: string;
-}
-
-interface ModelsStatus {
-  pcd_ml: ModelInfo;
-  raw_mobilenet: ModelInfo;
-  pcd_mobilenet: ModelInfo;
 }
 
 const RIPENESS_LABELS: Record<RipenessState, { label: string; sub: string; color: string }> = {
@@ -267,93 +248,11 @@ export default function BananaClassifierPage() {
   const [scanMessage, setScanMessage] = useState("");
 
   const [resultsData, setResultsData] = useState<MultiModelResponse | null>(null);
-  const [showModelManager, setShowModelManager] = useState(false);
-  const [uploadingModel, setUploadingModel] = useState<string | null>(null);
-  const [uploadSuccessMsg, setUploadSuccessMsg] = useState<string | null>(null);
-
-  const [modelsStatus, setModelsStatus] = useState<ModelsStatus>({
-    pcd_ml: { installed: false, filename: null, sizeMb: null },
-    raw_mobilenet: { installed: false, filename: null, sizeMb: null },
-    pcd_mobilenet: { installed: false, filename: null, sizeMb: null },
-  });
 
   const backendUrl = process.env.NEXT_PUBLIC_API_URL || "/api/classify";
   const [backendError, setBackendError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const modelUploadInputRef = useRef<HTMLInputElement>(null);
-  const currentUploadTargetRef = useRef<"pcd_ml" | "raw_mobilenet" | "pcd_mobilenet">("pcd_ml");
-
-  // --- Model Status Loader ---
-  const fetchModelsStatus = async () => {
-    try {
-      const res = await fetch("/api/models");
-      if (res.ok) {
-        const data = await res.json();
-        if (data.models) {
-          setModelsStatus(data.models);
-        }
-      }
-    } catch {
-      // Ignored
-    }
-  };
-
-  useEffect(() => {
-    fetchModelsStatus();
-  }, []);
-
-  // --- Model Upload Handlers ---
-  const handleModelFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    const targetType = currentUploadTargetRef.current;
-    setUploadingModel(targetType);
-    setUploadSuccessMsg(null);
-    setBackendError(null);
-
-    try {
-      const formData = new FormData();
-      formData.append("file", file);
-      formData.append("modelType", targetType);
-
-      const res = await fetch("/api/models", {
-        method: "POST",
-        body: formData,
-      });
-
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Gagal mengunggah file model");
-      }
-
-      setUploadSuccessMsg(`✓ File ${data.filename} (${data.sizeMb} MB) berhasil dipasang!`);
-      await fetchModelsStatus();
-
-      setTimeout(() => {
-        setUploadSuccessMsg(null);
-      }, 5000);
-    } catch (err: unknown) {
-      const error = err as Error;
-      setBackendError(`Gagal upload model: ${error.message}`);
-    } finally {
-      setUploadingModel(null);
-      if (modelUploadInputRef.current) modelUploadInputRef.current.value = "";
-    }
-  };
-
-  const triggerModelUpload = (type: "pcd_ml" | "raw_mobilenet" | "pcd_mobilenet") => {
-    currentUploadTargetRef.current = type;
-    if (modelUploadInputRef.current) {
-      if (type === "pcd_ml") {
-        modelUploadInputRef.current.accept = ".joblib,.pkl";
-      } else {
-        modelUploadInputRef.current.accept = ".keras,.h5";
-      }
-      modelUploadInputRef.current.click();
-    }
-  };
 
   // --- Scan Complete Effects (Audio & Confetti) ---
   const playBananaSound = () => {
@@ -537,11 +436,6 @@ export default function BananaClassifierPage() {
 
   const theme = getTheme();
   const currentState = isScanning ? "scanning" : resultsData ? resultsData.prediction : "idle";
-  const activeModelsCount = [
-    modelsStatus.pcd_ml.installed,
-    modelsStatus.raw_mobilenet.installed,
-    modelsStatus.pcd_mobilenet.installed,
-  ].filter(Boolean).length;
 
   // --- JSX Layout ---
   return (
@@ -555,13 +449,6 @@ export default function BananaClassifierPage() {
         style={{ background: theme.glow }}
       />
 
-      <input
-        ref={modelUploadInputRef}
-        type="file"
-        className="hidden"
-        onChange={handleModelFileSelected}
-      />
-
       {/* --- Section: Header --- */}
       <header className="relative z-20 border-b border-white/5 backdrop-blur-xl bg-slate-950/70 px-6 py-4">
         <div className="max-w-6xl mx-auto flex items-center justify-between">
@@ -573,159 +460,8 @@ export default function BananaClassifierPage() {
               Banana<span className="bg-gradient-to-r from-yellow-400 to-amber-300 bg-clip-text text-transparent">Lens</span>
             </h1>
           </div>
-
-          <div className="flex items-center gap-3">
-            <button
-              onClick={() => setShowModelManager(!showModelManager)}
-              className="flex items-center gap-2 text-xs px-3.5 py-2 rounded-xl bg-yellow-400/10 hover:bg-yellow-400/20 text-yellow-300 border border-yellow-400/30 transition-all font-semibold active:scale-95"
-            >
-              <FolderUp className="w-4 h-4 text-yellow-400" />
-              <span>Kelola & Upload 3 Model</span>
-              <span className="px-1.5 py-0.2 rounded-md bg-yellow-400/20 text-[10px] font-mono">
-                {activeModelsCount}/3 Siap
-              </span>
-            </button>
-          </div>
         </div>
       </header>
-
-      {/* --- Section: Model Manager Drawer --- */}
-      {showModelManager && (
-        <div className="relative z-20 max-w-6xl mx-auto w-full px-6 pt-4">
-          <div className="p-5 rounded-3xl bg-slate-900/95 border border-white/15 shadow-2xl backdrop-blur-xl">
-            <div className="flex items-center justify-between pb-3 border-b border-white/10 mb-4">
-              <div>
-                <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                  Ubah Model Disini
-                </h3>
-              </div>
-
-              <button
-                onClick={() => setShowModelManager(false)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {uploadSuccessMsg && (
-              <div className="mb-4 p-3 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs flex items-center gap-2">
-                <span>{uploadSuccessMsg}</span>
-              </div>
-            )}
-
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
-              {/* Slot 1: PCD + ML */}
-              <div className="p-4 rounded-2xl bg-slate-950/70 border border-white/10 flex flex-col justify-between">
-                <div>
-                  <div className="flex items-center justify-between mb-2">
-                    <span className="text-xs font-bold text-white flex items-center gap-1.5">
-                      1. PCD + ML
-                    </span>
-                    <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-white/5 text-slate-400">
-                      .joblib / .pkl
-                    </span>
-                  </div>
-                </div>
-
-                <div className="pt-3 border-t border-white/5 flex flex-col gap-2">
-                  <div className="text-[11px] flex items-center justify-between">
-                    <span className="text-slate-400">Status:</span>
-                    {modelsStatus.pcd_ml.installed ? (
-                      <span className="text-emerald-400 font-semibold flex items-center gap-1">
-                        <CheckCircle2 className="w-3 h-3" /> Terpasang ({modelsStatus.pcd_ml.sizeMb} MB)
-                      </span>
-                    ) : (
-                      <span className="text-slate-500">Belum diunggah</span>
-                    )}
-                  </div>
-
-                  <button
-                    onClick={() => triggerModelUpload("pcd_ml")}
-                    disabled={uploadingModel === "pcd_ml"}
-                    className="w-full py-2 px-3 rounded-xl bg-white/10 hover:bg-yellow-400 hover:text-slate-950 font-bold text-xs text-slate-200 transition-all flex items-center justify-center gap-2 active:scale-95 disabled:opacity-50"
-                  >
-                    <UploadCloud className="w-3.5 h-3.5" />
-                    <span>{uploadingModel === "pcd_ml" ? "Mengunggah..." : "Unggah File .joblib"}</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Slot 2: Raw + MobileNetV2 */}
-              <div className="p-4 rounded-2xl bg-slate-950/70 border border-white/10 flex flex-col justify-between">
-                <div>
-                  <div className="flex items-center justify-between mb-2">
-                    <span className="text-xs font-bold text-white flex items-center gap-1.5">
-                      2. Raw + MobileNetV2
-                    </span>
-                    <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-white/5 text-slate-400">
-                      .keras / .h5
-                    </span>
-                  </div>
-                </div>
-
-                <div className="pt-3 border-t border-white/5 flex flex-col gap-2">
-                  <div className="text-[11px] flex items-center justify-between">
-                    <span className="text-slate-400">Status:</span>
-                    {modelsStatus.raw_mobilenet.installed ? (
-                      <span className="text-emerald-400 font-semibold flex items-center gap-1">
-                        <CheckCircle2 className="w-3 h-3" /> Terpasang ({modelsStatus.raw_mobilenet.sizeMb} MB)
-                      </span>
-                    ) : (
-                      <span className="text-slate-500">Belum diunggah</span>
-                    )}
-                  </div>
-
-                  <button
-                    onClick={() => triggerModelUpload("raw_mobilenet")}
-                    disabled={uploadingModel === "raw_mobilenet"}
-                    className="w-full py-2 px-3 rounded-xl bg-white/10 hover:bg-yellow-400 hover:text-slate-950 font-bold text-xs text-slate-200 transition-all flex items-center justify-center gap-2 active:scale-95 disabled:opacity-50"
-                  >
-                    <UploadCloud className="w-3.5 h-3.5" />
-                    <span>{uploadingModel === "raw_mobilenet" ? "Mengunggah..." : "Unggah File .keras"}</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Slot 3: PCD + MobileNetV2 */}
-              <div className="p-4 rounded-2xl bg-slate-950/70 border border-white/10 flex flex-col justify-between">
-                <div>
-                  <div className="flex items-center justify-between mb-2">
-                    <span className="text-xs font-bold text-white flex items-center gap-1.5">
-                      3. PCD + MobileNetV2
-                    </span>
-                    <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-white/5 text-slate-400">
-                      .keras / .h5
-                    </span>
-                  </div>
-                </div>
-
-                <div className="pt-3 border-t border-white/5 flex flex-col gap-2">
-                  <div className="text-[11px] flex items-center justify-between">
-                    <span className="text-slate-400">Status:</span>
-                    {modelsStatus.pcd_mobilenet.installed ? (
-                      <span className="text-emerald-400 font-semibold flex items-center gap-1">
-                        <CheckCircle2 className="w-3 h-3" /> Terpasang ({modelsStatus.pcd_mobilenet.sizeMb} MB)
-                      </span>
-                    ) : (
-                      <span className="text-yellow-400/80 font-medium">Belum Diunggah</span>
-                    )}
-                  </div>
-
-                  <button
-                    onClick={() => triggerModelUpload("pcd_mobilenet")}
-                    disabled={uploadingModel === "pcd_mobilenet"}
-                    className="w-full py-2 px-3 rounded-xl bg-white/10 hover:bg-yellow-400 hover:text-slate-950 font-bold text-xs text-slate-200 transition-all flex items-center justify-center gap-2 active:scale-95 disabled:opacity-50"
-                  >
-                    <UploadCloud className="w-3.5 h-3.5" />
-                    <span>{uploadingModel === "pcd_mobilenet" ? "Mengunggah..." : "Unggah File .keras"}</span>
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* --- Section: Main Content --- */}
       <main className="relative z-10 max-w-6xl mx-auto w-full px-6 py-8 flex-1 flex flex-col justify-center">
@@ -901,7 +637,7 @@ export default function BananaClassifierPage() {
                     <div className="flex items-center gap-2">
                       <div>
                         <h4 className="text-sm font-extrabold text-white">1. PCD + ML</h4>
-                        <p className="text-[11px] text-slate-400">Random Forest · 135 Fitur PCD</p>
+                        <p className="text-[11px] text-slate-400">Random Forest · 140 Fitur PCD</p>
                       </div>
                     </div>
                   </div>
@@ -1054,10 +790,8 @@ export default function BananaClassifierPage() {
                       {resultsData.experiments.pcd_mobilenet.error || resultsData.experiments.pcd_mobilenet.note}
                     </div>
                   ) : (
-                    <div className="mt-2 py-2 text-center text-[11px] text-slate-500 italic">
-                      {modelsStatus.pcd_mobilenet.installed
-                        ? "Menunggu foto diunggah..."
-                        : "Model dapat diunggah lewat tombol 'Kelola & Upload 3 Model' di atas"}
+                    <div className="mt-2 py-2 text-center text-xs text-slate-500 font-medium">
+                      Menunggu foto diunggah...
                     </div>
                   )}
                 </div>
