@@ -22,12 +22,6 @@ except ImportError:
         response.headers.add("Access-Control-Allow-Methods", "GET,PUT,POST,DELETE,OPTIONS")
         return response
 
-# --- Optional Pandas Import ---
-try:
-    import pandas as pd
-except ImportError:
-    pd = None
-
 # --- Interpreter Helper ---
 try:
     from ai_edge_litert.interpreter import Interpreter
@@ -66,7 +60,7 @@ TFLITE_RAW_PATH = find_model_path("best_finetuned_model.tflite")
 TFLITE_MIXED_PATH = find_model_path("best_mixed_model.tflite")
 JOBLIB_MODEL_PATH = find_model_path("best_model.joblib")
 
-CLASS_NAMES = ["half_ripe", "ripe", "unripe"]
+CLASS_NAMES = ["unripe", "half_ripe", "ripe"]
 
 # --- Global Model In-Memory Cache ---
 model_pcd_ml = None
@@ -86,10 +80,8 @@ def load_all_models():
                 if imp and not hasattr(imp, "_fill_dtype"):
                     imp._fill_dtype = np.float64
             load_errors.pop("pcd_ml", None)
-            print(f"[OK] PCD+ML Model loaded from: {JOBLIB_MODEL_PATH}")
         except Exception as e:
             load_errors["pcd_ml"] = str(e)
-            print(f"[ERROR] PCD+ML load error: {e}")
     else:
         load_errors["pcd_ml"] = f"File {os.path.basename(JOBLIB_MODEL_PATH)} not found"
 
@@ -101,7 +93,6 @@ def load_all_models():
                 load_errors.pop("raw_mobilenet", None)
             except Exception as e:
                 load_errors["raw_mobilenet"] = str(e)
-                print(f"[ERROR] Raw TFLite load error: {e}")
         else:
             load_errors["raw_mobilenet"] = f"File {os.path.basename(TFLITE_RAW_PATH)} not found"
 
@@ -112,13 +103,33 @@ def load_all_models():
                 load_errors.pop("pcd_mobilenet", None)
             except Exception as e:
                 load_errors["pcd_mobilenet"] = str(e)
-                print(f"[ERROR] Mixed TFLite load error: {e}")
         else:
             load_errors["pcd_mobilenet"] = f"File {os.path.basename(TFLITE_MIXED_PATH)} not found"
 
 load_all_models()
 
-# --- Section: Pure NumPy Otsu & Feature Extraction ---
+# --- Section: Pure NumPy/SciKit-Image PCD Segmentation ---
+def resize_with_pad_rgb(rgb_arr, target_size=512):
+    h, w = rgb_arr.shape[:2]
+    scale = min(target_size / w, target_size / h)
+    new_w, new_h = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+
+    resample = Image.Resampling.BOX if scale < 1.0 else Image.Resampling.BILINEAR
+    resized = np.array(Image.fromarray(rgb_arr).resize((new_w, new_h), resample), dtype=np.uint8)
+
+    pad_top = (target_size - new_h) // 2
+    pad_bottom = target_size - new_h - pad_top
+    pad_left = (target_size - new_w) // 2
+    pad_right = target_size - new_w - pad_left
+
+    padded = np.pad(
+        resized,
+        ((pad_top, pad_bottom), (pad_left, pad_right), (0, 0)),
+        mode="constant",
+        constant_values=0,
+    )
+    return padded, (pad_top, pad_bottom, pad_left, pad_right)
+
 def compute_otsu_threshold(gray_arr):
     hist, _ = np.histogram(gray_arr, bins=256, range=(0, 256))
     total = gray_arr.size
@@ -141,81 +152,162 @@ def compute_otsu_threshold(gray_arr):
             threshold = i
     return threshold
 
-def extract_pcd_features_from_pil(pil_img, pipeline):
+def _elliptical_kernel(size):
+    r = (size - 1) / 2.0
+    yy, xx = np.ogrid[-r:r + 1, -r:r + 1]
+    return ((xx ** 2) / (r ** 2 + 1e-8) + (yy ** 2) / (r ** 2 + 1e-8)) <= 1.0
+
+def segment_banana_final_rgb(rgb_arr):
+    from scipy.ndimage import gaussian_filter, binary_fill_holes
+    from skimage.color import rgb2lab
+    from skimage.morphology import opening, closing
+    from skimage.measure import label, regionprops
+
+    rgb_padded, (pad_top, pad_bottom, pad_left, pad_right) = resize_with_pad_rgb(rgb_arr, 512)
+    h, w = rgb_padded.shape[:2]
+
+    blurred = np.clip(gaussian_filter(rgb_padded.astype(np.float32), sigma=(1.1, 1.1, 0)), 0, 255).astype(np.uint8)
+    lab_b = np.clip(rgb2lab(blurred / 255.0)[:, :, 2] + 128.0, 0, 255).astype(np.uint8)
+
+    y0, y1 = pad_top, h - pad_bottom
+    x0, x1 = pad_left, w - pad_right
+    ch_valid = lab_b[y0:y1, x0:x1]
+
+    th = compute_otsu_threshold(ch_valid)
+    valid_mask = np.where(ch_valid > th, 255, 0).astype(np.uint8)
+
+    c_h = max(1, min(10, valid_mask.shape[0] // 4))
+    c_w = max(1, min(10, valid_mask.shape[1] // 4))
+    corner_mean = np.mean([
+        valid_mask[:c_h, :c_w].mean(),
+        valid_mask[:c_h, -c_w:].mean(),
+        valid_mask[-c_h:, :c_w].mean(),
+        valid_mask[-c_h:, -c_w:].mean(),
+    ])
+    if corner_mean > 127:
+        valid_mask = 255 - valid_mask
+
+    mask_th = np.zeros((h, w), dtype=bool)
+    mask_th[y0:y1, x0:x1] = valid_mask > 0
+
+    mask_open = opening(mask_th, footprint=_elliptical_kernel(5))
+    mask_close = closing(mask_open, footprint=_elliptical_kernel(11))
+    mask_filled = binary_fill_holes(mask_close)
+
+    labeled = label(mask_filled, connectivity=2)
+    regions = regionprops(labeled)
+    if regions:
+        largest = max(regions, key=lambda r: r.area)
+        mask_final = (labeled == largest.label)
+    else:
+        mask_final = np.zeros((h, w), dtype=bool)
+        mask_final[y0:y1, x0:x1] = True
+
+    if pad_top > 0:
+        mask_final[:pad_top, :] = False
+    if pad_bottom > 0:
+        mask_final[h - pad_bottom:, :] = False
+    if pad_left > 0:
+        mask_final[:, :pad_left] = False
+    if pad_right > 0:
+        mask_final[:, w - pad_right:] = False
+
+    if np.sum(mask_final) < 50:
+        mask_final[y0:y1, x0:x1] = True
+
+    mask_uint8 = mask_final.astype(np.uint8) * 255
+    roi_rgb = np.where(mask_final[:, :, None], rgb_padded, 0).astype(np.uint8)
+    return roi_rgb, mask_uint8
+
+# --- Section: 140 PCD Feature Extraction ---
+def extract_pcd_features_from_segmented(roi_rgb, mask_uint8, pipeline):
+    from skimage.color import rgb2hsv
     from skimage.feature import graycomatrix, graycoprops
     from skimage.measure import label, regionprops
 
-    rgb_arr = np.array(pil_img.convert("RGB"), dtype=np.uint8)
-    hsv_arr = np.array(pil_img.convert("HSV"), dtype=np.uint8)
-    gray_arr = np.array(pil_img.convert("L"), dtype=np.uint8)
+    mask_bin = (mask_uint8 > 0).astype(np.uint8)
+    object_pixels = roi_rgb[mask_bin > 0]
+    features = {}
 
-    th = compute_otsu_threshold(gray_arr)
-    mask = (gray_arr < th).astype(np.uint8) * 255
-    if np.sum(mask > 0) < 50:
-        mask = np.ones_like(gray_arr, dtype=np.uint8) * 255
+    for idx, ch_name in enumerate(["R", "G", "B"]):
+        vals = object_pixels[:, idx]
+        features[f"{ch_name}_mean"] = float(np.mean(vals))
+        features[f"{ch_name}_std"] = float(np.std(vals))
+        features[f"{ch_name}_median"] = float(np.median(vals))
 
-    fg_mask = mask > 0
-    obj_ratio = float(np.sum(fg_mask) / mask.size)
-    data = {}
+    hsv_float = rgb2hsv(roi_rgb.astype(np.float32) / 255.0)
+    hsv_uint8 = np.empty_like(roi_rgb, dtype=np.uint8)
+    hsv_uint8[:, :, 0] = np.clip(np.floor(hsv_float[:, :, 0] * 180.0), 0, 179).astype(np.uint8)
+    hsv_uint8[:, :, 1] = np.round(hsv_float[:, :, 1] * 255.0).astype(np.uint8)
+    hsv_uint8[:, :, 2] = np.round(hsv_float[:, :, 2] * 255.0).astype(np.uint8)
+    hsv_pixels = hsv_uint8[mask_bin > 0]
 
-    channels = [
-        ('RGB_C1', rgb_arr[:, :, 0]), ('RGB_C2', rgb_arr[:, :, 1]), ('RGB_C3', rgb_arr[:, :, 2]),
-        ('HSV_C1', hsv_arr[:, :, 0]), ('HSV_C2', hsv_arr[:, :, 1]), ('HSV_C3', hsv_arr[:, :, 2])
-    ]
+    for idx, ch_name in enumerate(["H", "S", "V"]):
+        vals = hsv_pixels[:, idx]
+        features[f"{ch_name}_mean"] = float(np.mean(vals))
+        features[f"{ch_name}_std"] = float(np.std(vals))
+        features[f"{ch_name}_median"] = float(np.median(vals))
 
-    for name, ch in channels:
-        fg_vals = ch[fg_mask] if np.sum(fg_mask) > 0 else ch.flatten()
-        prefix = 'R' if name == 'RGB_C1' else 'G' if name == 'RGB_C2' else 'B' if name == 'RGB_C3' else 'H' if name == 'HSV_C1' else 'S' if name == 'HSV_C2' else 'V'
-        data[f"{prefix}_mean"] = float(np.mean(fg_vals))
-        data[f"{prefix}_std"] = float(np.std(fg_vals))
-        data[f"{prefix}_median"] = float(np.median(fg_vals))
+    for space_name, pixels, ranges in [
+        ("RGB", object_pixels, [(0, 256)] * 3),
+        ("HSV", hsv_pixels, [(0, 180), (0, 256), (0, 256)]),
+    ]:
+        for ch_idx, ch_name in enumerate(["C1", "C2", "C3"]):
+            hist, _ = np.histogram(pixels[:, ch_idx], bins=16, range=ranges[ch_idx], density=False)
+            hist = hist.astype(float)
+            hist /= max(hist.sum(), 1.0)
+            for bin_idx, val in enumerate(hist):
+                features[f"{space_name}_{ch_name}_hist_{bin_idx}"] = float(val)
 
-        hist, _ = np.histogram(fg_vals, bins=16, range=(0, 256), density=True)
-        for i, val in enumerate(hist):
-            data[f"{name}_hist_{i}"] = float(val)
+    gray = np.round(
+        0.299 * roi_rgb[:, :, 0] + 0.587 * roi_rgb[:, :, 1] + 0.114 * roi_rgb[:, :, 2]
+    ).astype(np.uint8)
+    ys, xs = np.where(mask_bin > 0)
+    gray_crop = gray[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+    mask_crop = mask_bin[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
 
-    data["object_pixel_ratio"] = obj_ratio
+    gray_quantized = (gray_crop // 16).astype(np.uint8)
+    gray_quantized[mask_crop == 0] = 0
 
-    masked_gray = np.where(mask > 0, gray_arr, 0).astype(np.uint8)
-    distances = [1]
-    angles = [0, np.pi/4, np.pi/2, 3*np.pi/4]
-    glcm = graycomatrix(masked_gray, distances=distances, angles=angles, levels=256, symmetric=True, normed=True)
-
-    angle_names = ['0', '45', '90', '135']
-    props = ['contrast', 'dissimilarity', 'homogeneity', 'energy', 'correlation']
-
-    for prop in props:
+    glcm = graycomatrix(
+        gray_quantized,
+        distances=[1],
+        angles=[0, np.pi / 4, np.pi / 2, 3 * np.pi / 4],
+        levels=16,
+        symmetric=True,
+        normed=True,
+    )
+    for prop in ["contrast", "dissimilarity", "homogeneity", "energy", "correlation"]:
         vals = graycoprops(glcm, prop)[0]
-        for idx, ang in enumerate(angle_names):
-            data[f"GLCM_{prop}_{ang}"] = float(vals[idx])
+        for angle_idx, angle_name in enumerate(["0", "45", "90", "135"]):
+            features[f"GLCM_{prop}_{angle_name}"] = float(vals[angle_idx])
 
-    labeled_mask = label(fg_mask)
-    regions = regionprops(labeled_mask)
+    labeled = label(mask_bin)
+    regions = regionprops(labeled)
     if regions:
-        largest = max(regions, key=lambda r: r.area)
-        area = float(largest.area)
-        perimeter = float(largest.perimeter)
-        circularity = float((4.0 * np.pi * area) / (perimeter ** 2)) if perimeter > 0 else 0.0
-        eccentricity = float(largest.eccentricity)
-        solidity = float(largest.solidity)
-        major_len = float(getattr(largest, "axis_major_length", getattr(largest, "major_axis_length", 0.0)))
-        minor_len = float(getattr(largest, "axis_minor_length", getattr(largest, "minor_axis_length", 0.0)))
-        aspect_ratio = float(major_len / minor_len) if minor_len > 0 else 1.0
+        main_prop = max(regions, key=lambda p: p.area)
+        area = float(main_prop.area)
+        perimeter = float(main_prop.perimeter)
+        circularity = float(4.0 * np.pi * area / (perimeter ** 2)) if perimeter > 0 else 0.0
+        eccentricity = float(main_prop.eccentricity)
+        solidity = float(main_prop.solidity)
+        major_len = float(getattr(main_prop, "axis_major_length", getattr(main_prop, "major_axis_length", 0.0)))
+        minor_len = float(getattr(main_prop, "axis_minor_length", getattr(main_prop, "minor_axis_length", 0.0)))
+        aspect_ratio = float(major_len / minor_len) if minor_len > 0 else 0.0
     else:
-        area, perimeter, circularity, eccentricity, solidity, aspect_ratio = 0.0, 0.0, 0.0, 0.0, 0.0, 1.0
+        area, perimeter, circularity, eccentricity, solidity, aspect_ratio = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
 
-    data["shape_area"] = area
-    data["shape_perimeter"] = perimeter
-    data["shape_circularity"] = circularity
-    data["shape_eccentricity"] = eccentricity
-    data["shape_solidity"] = solidity
-    data["shape_aspect_ratio"] = aspect_ratio
+    features["shape_area"] = area
+    features["shape_perimeter"] = perimeter
+    features["shape_circularity"] = circularity
+    features["shape_eccentricity"] = eccentricity
+    features["shape_solidity"] = solidity
+    features["shape_aspect_ratio"] = aspect_ratio
 
     expected_cols = getattr(pipeline, "feature_names_in_", None)
     if expected_cols is not None:
-        return np.array([[data.get(col, 0.0) for col in expected_cols]], dtype=np.float64)
-    else:
-        return np.array([list(data.values())], dtype=np.float64)
+        return np.array([[features.get(col, 0.0) for col in expected_cols]], dtype=np.float64)
+    return np.array([list(features.values())], dtype=np.float64)
 
 def normalize_label(raw_label):
     lbl = str(raw_label).lower().strip()
@@ -284,6 +376,8 @@ def predict():
     try:
         image_bytes = file.read()
         pil_img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        rgb_raw = np.array(pil_img, dtype=np.uint8)
+        roi_rgb_512, mask_final_512 = segment_banana_final_rgb(rgb_raw)
 
         results = {
             "status": "success",
@@ -293,7 +387,7 @@ def predict():
         # 1. PCD + ML
         if model_pcd_ml is not None:
             try:
-                features_input = extract_pcd_features_from_pil(pil_img, model_pcd_ml)
+                features_input = extract_pcd_features_from_segmented(roi_rgb_512, mask_final_512, model_pcd_ml)
                 clf = model_pcd_ml.named_steps.get("classifier", model_pcd_ml) if hasattr(model_pcd_ml, "named_steps") else model_pcd_ml
 
                 if hasattr(model_pcd_ml, "named_steps"):
@@ -319,7 +413,7 @@ def predict():
 
                 results["experiments"]["pcd_ml"] = {
                     "name": "PCD + ML",
-                    "method": "Ekstraksi Fitur Citra (Otsu, Warna, GLCM) + Random Forest",
+                    "method": "Ekstraksi 140 Fitur Citra (LAB b* Otsu, Warna, GLCM, Bentuk) + Random Forest",
                     "prediction": normalize_label(pred),
                     "confidence": round(conf, 1),
                     "available": True,
@@ -342,9 +436,8 @@ def predict():
         # 2. Raw + MobileNetV2 (TFLite)
         if interp_raw is not None:
             try:
-                resized_raw = pil_img.resize((224, 224), Image.Resampling.BILINEAR)
-                raw_arr = np.array(resized_raw, dtype=np.float32)
-                raw_proc = (raw_arr / 127.5) - 1.0
+                raw_224, _ = resize_with_pad_rgb(rgb_raw, 224)
+                raw_proc = (raw_224.astype(np.float32) / 127.5) - 1.0
                 raw_proc = np.expand_dims(raw_proc, axis=0)
 
                 input_details = interp_raw.get_input_details()
@@ -371,21 +464,11 @@ def predict():
             err_msg = load_errors.get("raw_mobilenet", "Model file not found")
             results["experiments"]["raw_mobilenet"] = {"name": "Raw + MobileNetV2", "available": False, "note": err_msg}
 
-        # 3. PCD + MobileNetV2 (TFLite with Otsu)
+        # 3. PCD + MobileNetV2 (TFLite with LAB b* Otsu)
         if interp_mixed is not None:
             try:
-                gray_arr = np.array(pil_img.convert("L"), dtype=np.uint8)
-                th = compute_otsu_threshold(gray_arr)
-                mask = (gray_arr < th).astype(np.uint8) * 255
-                if np.sum(mask > 0) < 50:
-                    mask = np.ones_like(gray_arr, dtype=np.uint8) * 255
-
-                rgb_arr = np.array(pil_img.convert("RGB"), dtype=np.uint8)
-                segmented_rgb = np.where(mask[:, :, None] > 0, rgb_arr, 0).astype(np.uint8)
-
-                seg_img = Image.fromarray(segmented_rgb).resize((224, 224), Image.Resampling.BILINEAR)
-                seg_arr = np.array(seg_img, dtype=np.float32)
-                seg_proc = (seg_arr / 127.5) - 1.0
+                seg_224, _ = resize_with_pad_rgb(roi_rgb_512, 224)
+                seg_proc = (seg_224.astype(np.float32) / 127.5) - 1.0
                 seg_proc = np.expand_dims(seg_proc, axis=0)
 
                 in_det = interp_mixed.get_input_details()
@@ -400,7 +483,7 @@ def predict():
 
                 results["experiments"]["pcd_mobilenet"] = {
                     "name": "PCD + MobileNetV2",
-                    "method": "Segmentasi Otsu + MobileNetV2",
+                    "method": "Segmentasi LAB b* Otsu + MobileNetV2",
                     "prediction": normalize_label(pred_lbl),
                     "confidence": round(conf * 100, 1),
                     "available": True,
@@ -412,8 +495,7 @@ def predict():
             err_msg = load_errors.get("pcd_mobilenet", "Model file not found")
             results["experiments"]["pcd_mobilenet"] = {"name": "PCD + MobileNetV2", "available": False, "note": err_msg}
 
-        # Final consensus
-        primary = results["experiments"].get("raw_mobilenet") or results["experiments"].get("pcd_ml") or results["experiments"].get("pcd_mobilenet")
+        primary = results["experiments"].get("pcd_ml") or results["experiments"].get("raw_mobilenet") or results["experiments"].get("pcd_mobilenet")
         if primary and primary.get("prediction"):
             results["prediction"] = primary["prediction"]
             results["confidence"] = primary["confidence"]
